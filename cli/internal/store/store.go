@@ -111,6 +111,29 @@ func Keys(path string) ([]string, error) {
 	return dotenv.Keys(f)
 }
 
+// Lookup returns key's raw value (see dotenv.Lookup). Like Keys, it needs no
+// lock. Callers must not print the result and should clear it when done.
+func Lookup(path, key string) (raw []byte, found bool, err error) {
+	f, err := os.Open(resolve(path))
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	return dotenv.Lookup(f, key)
+}
+
+// SameFile reports whether two paths refer to the same file after following
+// symlinks. Missing files compare by cleaned path.
+func SameFile(a, b string) bool {
+	ra, rb := resolve(a), resolve(b)
+	if ra == rb {
+		return true
+	}
+	fa, errA := os.Stat(ra)
+	fb, errB := os.Stat(rb)
+	return errA == nil && errB == nil && os.SameFile(fa, fb)
+}
+
 // resolve follows symlinks so that the rename replaces the real file rather
 // than clobbering the link with a regular file.
 func resolve(path string) string {

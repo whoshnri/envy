@@ -11,12 +11,17 @@ type Mode int
 const (
 	Upsert      Mode = iota // update if present, append if absent
 	ReplaceOnly             // update if present, report Missing if absent
+	Delete                  // remove every occurrence, report Missing if absent
 )
 
 type Edit struct {
 	Key   string
 	Value []byte
 	Mode  Mode
+	// Encoded means Value is already in file syntax (quotes included), as
+	// returned by Lookup, and is written verbatim. Used to copy a value
+	// between files without decoding it.
+	Encoded bool
 }
 
 type Outcome int
@@ -25,20 +30,22 @@ const (
 	Missing Outcome = iota
 	Updated
 	Added
+	Deleted
 )
 
 type Result struct {
 	Key         string
 	Outcome     Outcome
-	Occurrences int // how many existing assignments were rewritten
+	Occurrences int // how many existing assignments were rewritten or removed
 }
 
 // Rewrite streams r to w, applying edits. Memory use is one entry plus the
 // edit set, regardless of file size. Every occurrence of an edited key is
-// rewritten so the effective value is the new one even with duplicates.
+// rewritten (or removed) so the effective state matches the edit even when
+// the file has duplicates.
 //
-// Rewrite still writes the full output when a ReplaceOnly key is Missing;
-// the caller decides whether to commit it.
+// Rewrite still writes the full output when a key is Missing; the caller
+// decides whether to commit it.
 func Rewrite(r io.Reader, w io.Writer, edits []Edit) ([]Result, error) {
 	idx := make(map[string]int, len(edits))
 	enc := make([][]byte, len(edits))
@@ -50,11 +57,18 @@ func Rewrite(r io.Reader, w io.Writer, edits []Edit) ([]Result, error) {
 		if _, dup := idx[e.Key]; dup {
 			return nil, fmt.Errorf("key %s given more than once", e.Key)
 		}
-		v, err := EncodeValue(e.Value)
-		if err != nil {
-			return nil, fmt.Errorf("key %s: %w", e.Key, err)
+		idx[e.Key], res[i].Key = i, e.Key
+		switch {
+		case e.Mode == Delete:
+		case e.Encoded:
+			enc[i] = e.Value
+		default:
+			v, err := EncodeValue(e.Value)
+			if err != nil {
+				return nil, fmt.Errorf("key %s: %w", e.Key, err)
+			}
+			enc[i] = v
 		}
-		idx[e.Key], enc[i], res[i].Key = i, v, e.Key
 	}
 
 	bw := bufio.NewWriterSize(w, 32<<10)
@@ -68,7 +82,14 @@ func Rewrite(r io.Reader, w io.Writer, edits []Edit) ([]Result, error) {
 		if err != nil {
 			return nil, err
 		}
-		if k, ok := idx[e.Key]; ok && e.Key != "" {
+		k, ok := idx[e.Key]
+		switch {
+		case !ok || e.Key == "":
+			bw.Write(e.Raw)
+		case edits[k].Mode == Delete:
+			res[k].Occurrences++
+			continue // drop the entry, including all lines of a multi-line value
+		default:
 			bw.Write(e.Raw[:e.valStart])
 			bw.Write(enc[k])
 			if e.valEnd < len(e.Raw) && e.Raw[e.valEnd] == '#' {
@@ -76,8 +97,6 @@ func Rewrite(r io.Reader, w io.Writer, edits []Edit) ([]Result, error) {
 			}
 			bw.Write(e.Raw[e.valEnd:])
 			res[k].Occurrences++
-		} else {
-			bw.Write(e.Raw)
 		}
 		endsNL, empty = e.Raw[len(e.Raw)-1] == '\n', false
 	}
@@ -85,6 +104,8 @@ func Rewrite(r io.Reader, w io.Writer, edits []Edit) ([]Result, error) {
 	eol := rd.EOL()
 	for k, e := range edits {
 		switch {
+		case res[k].Occurrences > 0 && e.Mode == Delete:
+			res[k].Outcome = Deleted
 		case res[k].Occurrences > 0:
 			res[k].Outcome = Updated
 		case e.Mode == Upsert:
@@ -126,4 +147,34 @@ func Keys(r io.Reader) ([]string, error) {
 			keys = append(keys, e.Key)
 		}
 	}
+}
+
+// Lookup returns the effective value of key exactly as written in the file
+// (quotes included), using the last occurrence as dotenv loaders do. The
+// result must never be printed; it exists to be checked for emptiness or
+// passed back to Rewrite as an Encoded edit.
+func Lookup(r io.Reader, key string) (raw []byte, found bool, err error) {
+	rd := NewReader(r)
+	for {
+		e, err := rd.Next()
+		if err == io.EOF {
+			return raw, found, nil
+		}
+		if err != nil {
+			clear(raw)
+			return nil, false, err
+		}
+		if e.Key == key {
+			clear(raw)
+			raw, found = e.Raw[e.valStart:e.valEnd], true
+		} else {
+			clear(e.Raw)
+		}
+	}
+}
+
+// IsEmpty reports whether a raw value from Lookup is empty: nothing at all,
+// or a pair of matching quotes with nothing between them.
+func IsEmpty(raw []byte) bool {
+	return len(raw) == 0 || (len(raw) == 2 && isQuote(raw[0]) && raw[1] == raw[0])
 }

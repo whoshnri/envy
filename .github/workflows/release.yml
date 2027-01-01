@@ -1,0 +1,65 @@
+# Builds envy for every supported platform when a cli/v* tag is pushed and
+# attaches the archives, SKILL.md and checksums.txt to the GitHub release.
+# Asset names carry no version, so
+#   https://github.com/whoshnri/envy/releases/latest/download/<asset>
+# always points at the newest release.
+name: release
+
+on:
+  push:
+    tags: ["cli/v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: Test
+        working-directory: cli
+        run: go test -race ./...
+
+      - name: Build
+        working-directory: cli
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          version="${TAG#cli/}"
+          dist="$GITHUB_WORKSPACE/dist"
+          mkdir -p "$dist"
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            goos="${target%/*}"; goarch="${target#*/}"
+            name="envy_${goos}_${goarch}"
+            bin=envy; [ "$goos" = windows ] && bin=envy.exe
+            out="build/$name"
+            mkdir -p "$out"
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+              go build -trimpath -ldflags "-s -w -X main.version=$version" -o "$out/$bin" ./cmd/envy
+            cp ../LICENSE ../README.md "$out/"
+            if [ "$goos" = windows ]; then
+              (cd "$out" && zip -q "$dist/$name.zip" "$bin" LICENSE README.md)
+            else
+              tar -C "$out" -czf "$dist/$name.tar.gz" "$bin" LICENSE README.md
+            fi
+          done
+          cp ../skill/envy/SKILL.md "$dist/SKILL.md"
+          (cd "$dist" && sha256sum * > checksums.txt && cat checksums.txt)
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "envy ${TAG#cli/}" --generate-notes
+          fi

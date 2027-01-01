@@ -123,3 +123,55 @@ func TestLongLine(t *testing.T) {
 		t.Fatal("long line not passed through intact")
 	}
 }
+
+func del(k string) Edit { return Edit{Key: k, Mode: Delete} }
+
+func TestDelete(t *testing.T) {
+	tests := []struct {
+		name, in, want string
+		out            Outcome
+	}{
+		{"middle", "A=1\nK=2\nC=3\n", "A=1\nC=3\n", Deleted},
+		{"last without newline", "A=1\nK=2", "A=1\n", Deleted},
+		{"multiline", "A=1\nK=\"x\ny\"\nB=2\n", "A=1\nB=2\n", Deleted},
+		{"duplicates", "K=1\nA=1\nK=2\n", "A=1\n", Deleted},
+		{"export", "export K=1\nA=1\n", "A=1\n", Deleted},
+		{"keeps comments", "# c\nK=1 # note\n\nA=1\n", "# c\n\nA=1\n", Deleted},
+		{"missing", "A=1\n", "A=1\n", Missing},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, res := rewrite(t, tc.in, del("K"))
+			if got != tc.want {
+				t.Errorf("got %q want %q", got, tc.want)
+			}
+			if res[0].Outcome != tc.out {
+				t.Errorf("outcome %v want %v", res[0].Outcome, tc.out)
+			}
+		})
+	}
+	if _, res := rewrite(t, "K=1\nK=2\n", del("K")); res[0].Occurrences != 2 {
+		t.Fatalf("occurrences %d", res[0].Occurrences)
+	}
+}
+
+func TestLookupAndEncodedCopy(t *testing.T) {
+	src := "A=first\nKEY=\"multi\nline\" # c\nE=''\nA='second'\n"
+	raw, found, err := Lookup(strings.NewReader(src), "A")
+	if err != nil || !found || string(raw) != "'second'" {
+		t.Fatalf("A: %q %v %v", raw, found, err)
+	}
+	raw, _, _ = Lookup(strings.NewReader(src), "KEY")
+	got, _ := rewrite(t, "X=1\n", Edit{Key: "COPY", Value: raw, Mode: Upsert, Encoded: true})
+	if want := "X=1\nCOPY=\"multi\nline\"\n"; got != want {
+		t.Fatalf("copy: got %q want %q", got, want)
+	}
+	if _, found, _ := Lookup(strings.NewReader(src), "NOPE"); found {
+		t.Fatal("NOPE found")
+	}
+	for raw, want := range map[string]bool{"": true, "''": true, `""`: true, "``": true, "'x'": false, "x": false, `"'`: false} {
+		if IsEmpty([]byte(raw)) != want {
+			t.Errorf("IsEmpty(%q) != %v", raw, want)
+		}
+	}
+}
